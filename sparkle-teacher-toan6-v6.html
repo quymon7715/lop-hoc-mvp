@@ -1806,29 +1806,27 @@
       }
 
       function loadData() {
+        // Luôn khởi tạo RAM sạch, chờ dữ liệu chuẩn 100% từ API Supabase
+        // (Chỉ đọc lại homeworkMeta cục bộ nếu có)
+        const base = defaultData();
         try {
           const raw = localStorage.getItem(DATA_KEY);
-          if (!raw) return defaultData();
-          const p = JSON.parse(raw);
-          return {
-            materials: Array.isArray(p.materials) ? p.materials : [],
-            homeworkMeta: p.homeworkMeta && typeof p.homeworkMeta === 'object' ? p.homeworkMeta : {},
-            practiceRooms: p.practiceRooms && typeof p.practiceRooms === 'object' ? p.practiceRooms : {},
-            exercises: Array.isArray(p.exercises) ? p.exercises : [],
-            participants: Array.isArray(p.participants) ? p.participants : [],
-            submissions: Array.isArray(p.submissions) ? p.submissions : [],
-          };
-        } catch {
-          return defaultData();
-        }
+          if (raw) {
+            const p = JSON.parse(raw);
+            if (p.homeworkMeta && typeof p.homeworkMeta === 'object') {
+              base.homeworkMeta = p.homeworkMeta;
+            }
+          }
+        } catch {}
+        return base;
       }
 
       function saveData(data) {
         try {
-          localStorage.setItem(DATA_KEY, JSON.stringify(data));
+          // Chỉ lưu homeworkMeta, tuyệt đối không cache exercises/rooms/materials/participants
+          localStorage.setItem(DATA_KEY, JSON.stringify({ homeworkMeta: data.homeworkMeta || {} }));
           return true;
-        } catch (err) {
-          console.error('Lỗi lưu localStorage:', err);
+        } catch {
           return false;
         }
       }
