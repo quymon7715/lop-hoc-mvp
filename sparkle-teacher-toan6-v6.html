@@ -1943,7 +1943,7 @@
         if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
         syncDebounceTimer = setTimeout(() => {
           syncDebounceTimer = null;
-          syncFromSupabase();
+          syncFromSupabase(true);
         }, delay);
       }
 
@@ -2093,7 +2093,7 @@ END $$;`;
       function init() {
         if ('BroadcastChannel' in window && !bc) {
           bc = new BroadcastChannel('sparkle_teacher_realtime_v2');
-          bc.onmessage = (ev) => handleIncomingEvent(ev.data);
+          bc.onmessage = (ev) => handleIncomingEvent(ev.data ? { ...ev.data, _fromLocalTab: true } : null);
         }
 
         window.addEventListener('storage', (e) => {
@@ -2147,6 +2147,59 @@ END $$;`;
         };
         if (idx >= 0) AppState.state.submissions[idx] = { ...AppState.state.submissions[idx], ...mapped };
         else AppState.state.submissions.push(mapped);
+      }
+
+      function applyExerciseRow(ex, toFront = false) {
+        if (!ex || !ex.id) return;
+        const idx = AppState.state.exercises.findIndex((x) => x.id === ex.id);
+        const prev = idx >= 0 ? AppState.state.exercises[idx] : {};
+        const mapped = {
+          ...prev,
+          id: ex.id,
+          roomId: ex.room_id ?? ex.roomId,
+          title: ex.exercise_title ?? ex.title,
+          url: (ex.exercise_url ?? ex.url) || '',
+          format: (ex.exercise_type ?? ex.format) || 'html',
+          answerKey: (ex.answer_key ?? ex.answerKey) || '',
+          maxScore: Number((ex.max_score ?? ex.maxScore) ?? 10),
+          sourceType: prev.sourceType || 'link',
+          updatedAt: ex.created_at || ex.updatedAt || new Date().toISOString(),
+        };
+        if (idx >= 0) {
+          if (toFront) {
+            AppState.state.exercises.splice(idx, 1);
+            AppState.state.exercises.unshift(mapped);
+          } else {
+            AppState.state.exercises[idx] = mapped;
+          }
+        } else if (toFront) {
+          AppState.state.exercises.unshift(mapped);
+        } else {
+          AppState.state.exercises.push(mapped);
+        }
+      }
+
+      function applyMaterialRow(m) {
+        if (!m || !m.id) return;
+        const idx = AppState.state.materials.findIndex((x) => x.id === m.id);
+        const prev = idx >= 0 ? AppState.state.materials[idx] : {};
+        const fileUrl = (m.file_url ?? m.url) || '';
+        const fileName = m.file_name ?? m.title ?? '';
+        const storagePath = m.storage_path ?? m.blobKey ?? null;
+        const mapped = {
+          ...prev,
+          id: m.id,
+          lessonId: m.lesson_id ?? m.lessonId,
+          materialType: m.material_type ?? m.materialType,
+          title: fileName,
+          format: (m.file_type ?? m.format) || detectFormatFromNameOrUrl(fileUrl || fileName),
+          sourceType: storagePath ? 'file' : (fileUrl ? 'link' : (prev.sourceType || 'link')),
+          blobKey: storagePath,
+          url: fileUrl,
+          updatedAt: m.updated_at || m.created_at || m.updatedAt || new Date().toISOString(),
+        };
+        if (idx >= 0) AppState.state.materials[idx] = mapped;
+        else AppState.state.materials.unshift(mapped);
       }
 
       function connectSupabaseFromConfig(forceReconnect = false) {
@@ -2229,8 +2282,24 @@ END $$;`;
                 if (monId) PracticeRoomManager.refreshStudentMonitor(monId);
               }
             })
-            .on('postgres_changes', { event: '*', schema: 'public', table: 'exercises' }, () => scheduleSync(600))
-            .on('postgres_changes', { event: '*', schema: 'public', table: 'lesson_materials' }, () => scheduleSync(600))
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'exercises' }, (payload) => {
+              if (payload.eventType === 'DELETE' && payload.old?.id) {
+                AppState.state.exercises = AppState.state.exercises.filter((x) => x.id !== payload.old.id);
+              } else if (payload.new) {
+                applyExerciseRow(payload.new);
+              }
+              AppState.persist(false);
+              UIRenderer.renderAll();
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'lesson_materials' }, (payload) => {
+              if (payload.eventType === 'DELETE' && payload.old?.id) {
+                AppState.state.materials = AppState.state.materials.filter((x) => x.id !== payload.old.id);
+              } else if (payload.new) {
+                applyMaterialRow(payload.new);
+              }
+              AppState.persist(false);
+              UIRenderer.renderAll();
+            })
             .subscribe((status) => {
               isSubscribed = (status === 'SUBSCRIBED');
               if (isSubscribed && queuedBroadcasts.length > 0) {
@@ -2535,33 +2604,43 @@ END $$;`;
             subsRes.data.forEach((s) => applySubmissionRow(s));
           }
           if (!exRes.error && Array.isArray(exRes.data)) {
-            exRes.data.forEach((ex) => {
-              const idx = AppState.state.exercises.findIndex((x) => x.id === ex.id);
-              const mapped = {
-                id: ex.id, roomId: ex.room_id, title: ex.exercise_title, url: ex.exercise_url,
-                format: ex.exercise_type, answerKey: ex.answer_key || '', maxScore: ex.max_score || 10,
-                sourceType: 'link', updatedAt: ex.created_at,
+            const prevExMap = new Map(AppState.state.exercises.map((x) => [x.id, x]));
+            // Ghi đè bằng danh sách chuẩn từ Server -> tự động quét sạch mọi bài tập đã bị xóa khỏi localStorage
+            AppState.state.exercises = exRes.data.map((ex) => {
+              const prev = prevExMap.get(ex.id) || {};
+              return {
+                ...prev,
+                id: ex.id,
+                roomId: ex.room_id,
+                title: ex.exercise_title,
+                url: ex.exercise_url || '',
+                format: ex.exercise_type || 'html',
+                answerKey: ex.answer_key || '',
+                maxScore: Number(ex.max_score ?? 10),
+                sourceType: prev.sourceType || 'link',
+                updatedAt: ex.created_at || prev.updatedAt || new Date().toISOString(),
               };
-              if (idx >= 0) AppState.state.exercises[idx] = { ...AppState.state.exercises[idx], ...mapped };
-              else AppState.state.exercises.push(mapped);
             });
           }
           if (!matsRes.error && Array.isArray(matsRes.data)) {
-            matsRes.data.forEach((m) => {
-              const idx = AppState.state.materials.findIndex((x) => x.id === m.id);
-              const mapped = {
+            const prevMatMap = new Map(AppState.state.materials.map((x) => [x.id, x]));
+            // Ghi đè bằng danh sách chuẩn từ Server -> tự động quét sạch học liệu đã bị xóa khỏi localStorage
+            AppState.state.materials = matsRes.data.map((m) => {
+              const prev = prevMatMap.get(m.id) || {};
+              const fileUrl = m.file_url || '';
+              const storagePath = m.storage_path || null;
+              return {
+                ...prev,
                 id: m.id,
                 lessonId: m.lesson_id,
                 materialType: m.material_type,
                 title: m.file_name,
-                format: m.file_type || detectFormatFromNameOrUrl(m.file_url || m.file_name),
-                sourceType: m.file_url ? 'link' : 'file',
-                blobKey: m.storage_path || null,
-                url: m.file_url || '',
-                updatedAt: m.updated_at || m.created_at || new Date().toISOString(),
+                format: m.file_type || detectFormatFromNameOrUrl(fileUrl || m.file_name),
+                sourceType: storagePath ? 'file' : 'link',
+                blobKey: storagePath,
+                url: fileUrl,
+                updatedAt: m.updated_at || m.created_at || prev.updatedAt || new Date().toISOString(),
               };
-              if (idx >= 0) AppState.state.materials[idx] = { ...AppState.state.materials[idx], ...mapped };
-              else AppState.state.materials.unshift(mapped);
             });
           }
 
@@ -2689,9 +2768,25 @@ END $$;`;
         if (!msg || !msg.eventType) return;
         const { eventType, payload } = msg;
         if (eventType === 'DATA_SYNC') {
-          AppState.reloadFromLocal();
-          UIRenderer.renderAll();
-          if (PracticeRoomManager.isOpen()) PracticeRoomManager.renderRoomView();
+           if (payload?.table === 'exercises') {
+             if (payload.action === 'delete' && payload.id) {
+               AppState.state.exercises = AppState.state.exercises.filter((x) => x.id !== payload.id);
+             } else if (payload.item) {
+               applyExerciseRow(payload.item, Boolean(payload.toFront));
+             }
+             AppState.persist(false);
+           } else if (payload?.table === 'lesson_materials') {
+             if (payload.action === 'delete' && payload.id) {
+               AppState.state.materials = AppState.state.materials.filter((x) => x.id !== payload.id);
+             } else if (payload.item) {
+               applyMaterialRow(payload.item);
+             }
+             AppState.persist(false);
+           } else if (msg._fromLocalTab) {
+             AppState.reloadFromLocal();
+           }
+           UIRenderer.renderAll();
+           if (PracticeRoomManager.isOpen()) PracticeRoomManager.renderRoomView();
         } else if (eventType === 'DATA_SYNC_EXERCISES') {
           if (StudentRoomManager.isOpen() && payload?.roomId) {
             fetchExercisesForRoom(payload.roomId).then(() => StudentRoomManager.renderStudentView());
@@ -3413,11 +3508,15 @@ ALTER TABLE public.practice_rooms ADD CONSTRAINT practice_rooms_room_number_chec
         } else {
           state.materials.unshift(material);
         }
-        persist();
+        persist(false);
         SupabaseEngine.upsertRecord('lesson_materials', {
           id: material.id, lesson_id: material.lessonId, material_type: material.materialType,
           file_name: material.title, file_type: material.format, file_url: material.url || null,
           storage_path: material.blobKey || null, updated_at: material.updatedAt,
+        }).then((res) => {
+          if (!res?.error) {
+            SupabaseEngine.broadcast('DATA_SYNC', { action: 'upsert', table: 'lesson_materials', item: material, ts: Date.now() });
+          }
         });
       }
 
@@ -3428,8 +3527,9 @@ ALTER TABLE public.practice_rooms ADD CONSTRAINT practice_rooms_room_number_chec
         const mat = state.materials[idx];
         if (mat.sourceType === 'file' && mat.blobKey) await StorageAdapter.deleteFileBlob(mat.blobKey).catch(() => {});
         state.materials.splice(idx, 1);
-        persist();
+        persist(false);
         await SupabaseEngine.deleteRecord('lesson_materials', materialId);
+        SupabaseEngine.broadcast('DATA_SYNC', { action: 'delete', table: 'lesson_materials', id: materialId, ts: Date.now() });
         return true;
       }
 
@@ -3547,7 +3647,7 @@ ALTER TABLE public.practice_rooms ADD CONSTRAINT practice_rooms_room_number_chec
           if (isGame) state.exercises.unshift(exercise);
           else state.exercises.push(exercise);
         }
-        persist();
+        persist(false);
         const result = await SupabaseEngine.upsertRecord('exercises', {
           id: exercise.id, room_id: exercise.roomId, exercise_title: exercise.title,
           exercise_url: exercise.url || null, exercise_type: exercise.format || 'game_embed',
@@ -3557,7 +3657,7 @@ ALTER TABLE public.practice_rooms ADD CONSTRAINT practice_rooms_room_number_chec
           console.error('Không lưu được bài tập/trò chơi lên Supabase:', result.error);
           return result;
         }
-        SupabaseEngine.broadcast('DATA_SYNC', { table: 'exercises', roomId: exercise.roomId, ts: Date.now() });
+        SupabaseEngine.broadcast('DATA_SYNC', { action: 'upsert', table: 'exercises', roomId: exercise.roomId, item: exercise, toFront: isGame, ts: Date.now() });
         return result || { data: exercise };
       }
 
@@ -3569,9 +3669,9 @@ ALTER TABLE public.practice_rooms ADD CONSTRAINT practice_rooms_room_number_chec
         if (!isGame && !requireAdmin('xóa bài luyện tập')) return false;
         if (ex.sourceType === 'file' && ex.blobKey) await StorageAdapter.deleteFileBlob(ex.blobKey).catch(() => {});
         state.exercises.splice(idx, 1);
-        persist();
+        persist(false);
         await SupabaseEngine.deleteRecord('exercises', exerciseId);
-        SupabaseEngine.broadcast('DATA_SYNC', { table: 'exercises', roomId: ex.roomId, ts: Date.now() });
+        SupabaseEngine.broadcast('DATA_SYNC', { action: 'delete', table: 'exercises', roomId: ex.roomId, id: exerciseId, ts: Date.now() });
         return true;
       }
 
@@ -3581,14 +3681,14 @@ ALTER TABLE public.practice_rooms ADD CONSTRAINT practice_rooms_room_number_chec
         const [picked] = state.exercises.splice(idx, 1);
         picked.updatedAt = new Date().toISOString();
         state.exercises.unshift(picked);
-        persist();
+        persist(false);
         SupabaseEngine.upsertRecord('exercises', {
           id: picked.id, room_id: picked.roomId, exercise_title: picked.title,
           exercise_url: picked.url || null, exercise_type: picked.format || 'game_embed',
           answer_key: picked.answerKey || null, max_score: picked.maxScore || 10,
           created_at: new Date().toISOString(),
         });
-        SupabaseEngine.broadcast('DATA_SYNC', { table: 'exercises', roomId: picked.roomId, activeGameId: picked.id, ts: Date.now() });
+        SupabaseEngine.broadcast('DATA_SYNC', { action: 'upsert', table: 'exercises', roomId: picked.roomId, item: picked, toFront: true, ts: Date.now() });
       }
 
       function awardQuickGamePoints(roomId, studentId, deltaPoints) {
