@@ -27,6 +27,14 @@
     padding: 0;
     font-family: Verdana, Geneva, sans-serif;
     user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input, textarea {
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   html, body {
@@ -335,6 +343,7 @@
     border: 2px solid #cbd5e1;
     margin: 6px 0;
     overflow: hidden;
+    touch-action: none;
   }
 
   svg#board-svg {
@@ -342,6 +351,11 @@
     height: 100%;
     touch-action: none;
     cursor: crosshair;
+  }
+
+  /* Giữ mục tiêu chạm luôn nằm trên thẻ gốc #board-svg kể cả khi vẽ lại innerHTML trên iPad */
+  svg#board-svg * {
+    pointer-events: none;
   }
 
   .board-status-strip {
@@ -1361,16 +1375,25 @@ const Board = {
   tempPoints: [],
   hoverGrid: null,
   errorMarkers: [], // [{gx, gy}] highlighted in orange when grading fails
+  isPointerDown: false,
+  pointerDownGrid: null,
+  justStartedFirstPoint: false,
 
   init() {
     const svg = document.getElementById("board-svg");
-    svg.addEventListener("pointermove", e => this.onPointerMove(e));
     svg.addEventListener("pointerdown", e => this.onPointerDown(e));
+    svg.addEventListener("pointermove", e => this.onPointerMove(e));
+    svg.addEventListener("pointerup", e => this.onPointerUp(e));
+    svg.addEventListener("pointercancel", e => this.onPointerCancel(e));
+    // Ngăn Safari trên iPad kích hoạt cuộn ngầm hoặc kính lúp khi giữ ngón tay trên bảng vẽ
+    svg.addEventListener("touchstart", e => e.preventDefault(), { passive: false });
   },
 
   setTool(tool) {
     this.currentTool = tool;
     this.tempPoints = [];
+    this.isPointerDown = false;
+    this.justStartedFirstPoint = false;
     document.querySelectorAll(".tool-btn").forEach(b => b.classList.remove("active"));
     const btn = document.getElementById("tool-" + tool);
     if (btn) btn.classList.add("active");
@@ -1379,13 +1402,13 @@ const Board = {
     finishBtn.style.display = (tool === "polyline" || tool === "polygon") ? "inline-block" : "none";
 
     const instructions = {
-      segment: "Công cụ: Đoạn thẳng — Nhấn điểm đầu và điểm cuối trên giao điểm lưới.",
-      polyline: "Công cụ: Đường gấp khúc — Nhấn liên tiếp các đỉnh, bấm '✔ Kết thúc hình' để hoàn tất.",
-      polygon: "Công cụ: Đa giác — Nhấn các đỉnh và nhấn lại điểm đầu (hoặc '✔ Kết thúc hình') để khép kín.",
-      curve: "Công cụ: Đường cong — Nhấn điểm đầu và điểm cuối để tạo cánh cong đối xứng.",
-      point: "Công cụ: Đánh dấu điểm — Nhấn vào giao điểm lưới ô vuông để tạo điểm.",
-      label: "Công cụ: Ghi nhãn — Nhấn vào một điểm đã vẽ để đặt tên (ví dụ: A', B', C', D', C).",
-      eraser: "Công cụ: Tẩy nét vẽ — Nhấn trực tiếp vào nét vẽ hoặc điểm do em tạo để xóa."
+      segment: "Công cụ: Đoạn thẳng — Chạm kéo từ điểm đầu đến điểm cuối (hoặc chấm lần lượt 2 điểm).",
+      polyline: "Công cụ: Đường gấp khúc — Chạm liên tiếp các đỉnh, bấm '✔ Kết thúc hình' để hoàn tất.",
+      polygon: "Công cụ: Đa giác — Chạm các đỉnh và chạm lại điểm đầu (hoặc '✔ Kết thúc hình') để khép kín.",
+      curve: "Công cụ: Đường cong — Chạm kéo (hoặc chấm 2 điểm) để tạo cánh cong đối xứng.",
+      point: "Công cụ: Đánh dấu điểm — Chạm vào giao điểm lưới ô vuông để tạo điểm.",
+      label: "Công cụ: Ghi nhãn — Chạm vào một điểm đã vẽ để đặt tên (ví dụ: A', B', C', D', C).",
+      eraser: "Công cụ: Tẩy nét vẽ — Chạm hoặc vuốt qua nét vẽ / điểm do em tạo để xóa."
     };
     document.getElementById("tool-instruction").textContent = instructions[tool] || "";
     this.render();
@@ -1393,33 +1416,96 @@ const Board = {
 
   getEventGridCoords(e) {
     const svg = document.getElementById("board-svg");
-    const pt = svg.createSVGPoint();
-    pt.x = e.clientX;
-    pt.y = e.clientY;
-    const ctm = svg.getScreenCTM();
-    if (!ctm) return { gx: 0, gy: 0 };
-    const cursor = pt.matrixTransform(ctm.inverse());
-    return toGrid(cursor.x, cursor.y);
-  },
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { gx: 0, gy: 0 };
 
-  onPointerMove(e) {
-    const g = this.getEventGridCoords(e);
-    this.hoverGrid = g;
-    document.getElementById("coord-readout").textContent = `Tọa độ lưới: (${g.gx}; ${g.gy})`;
-    this.render();
+    const clientX = e.clientX ?? (e.changedTouches && e.changedTouches[0]?.clientX) ?? 0;
+    const clientY = e.clientY ?? (e.changedTouches && e.changedTouches[0]?.clientY) ?? 0;
+
+    // Tính trực tiếp từ khung hiển thị thực tế (khắc phục lỗi lệch getScreenCTM trên iPad khi có CSS scale)
+    const vbW = 760, vbH = 490;
+    const scale = Math.min(rect.width / vbW, rect.height / vbH);
+    const offsetX = rect.left + (rect.width - vbW * scale) / 2;
+    const offsetY = rect.top + (rect.height - vbH * scale) / 2;
+
+    const svgX = (clientX - offsetX) / scale;
+    const svgY = (clientY - offsetY) / scale;
+    return toGrid(svgX, svgY);
   },
 
   onPointerDown(e) {
     if (!session || !session.assigned) return;
-    const g = this.getEventGridCoords(e);
-    const qState = session.questions[session.currentIndex];
-    const qMeta = QUESTIONS[session.currentIndex];
+    e.preventDefault();
+    const svg = document.getElementById("board-svg");
+    if (svg.setPointerCapture && e.pointerId !== undefined) {
+      try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+    }
 
-    // Clear previous error markers on active edit
+    const g = this.getEventGridCoords(e);
+    this.isPointerDown = true;
+    this.pointerDownGrid = g;
+    this.hoverGrid = g;
     this.errorMarkers = [];
+    document.getElementById("coord-readout").textContent = `Tọa độ lưới: (${g.gx}; ${g.gy})`;
 
     if (this.currentTool === "eraser") {
       this.eraseAt(g);
+      return;
+    }
+
+    if (this.currentTool === "segment" || this.currentTool === "curve") {
+      if (this.tempPoints.length === 0) {
+        this.tempPoints.push({ gx: g.gx, gy: g.gy });
+        this.justStartedFirstPoint = true;
+      } else {
+        this.justStartedFirstPoint = false;
+      }
+      this.render();
+      return;
+    }
+
+    if (this.currentTool === "polyline" || this.currentTool === "polygon") {
+      if (this.tempPoints.length === 0) {
+        this.tempPoints.push({ gx: g.gx, gy: g.gy });
+        this.justStartedFirstPoint = true;
+      } else {
+        this.justStartedFirstPoint = false;
+      }
+      this.render();
+      return;
+    }
+
+    this.render();
+  },
+
+  onPointerMove(e) {
+    const g = this.getEventGridCoords(e);
+    // Chỉ render lại khi con trỏ sang giao điểm lưới mới -> tránh giật và mất cảm ứng trên iPad
+    if (this.hoverGrid && this.hoverGrid.gx === g.gx && this.hoverGrid.gy === g.gy) {
+      return;
+    }
+    this.hoverGrid = g;
+    document.getElementById("coord-readout").textContent = `Tọa độ lưới: (${g.gx}; ${g.gy})`;
+
+    if (this.isPointerDown && this.currentTool === "eraser") {
+      this.eraseAt(g);
+      return;
+    }
+    this.render();
+  },
+
+  onPointerUp(e) {
+    if (!this.isPointerDown) return;
+    this.isPointerDown = false;
+    if (!session || !session.assigned) return;
+
+    const g = this.getEventGridCoords(e);
+    const qMeta = QUESTIONS[session.currentIndex];
+    const isTouch = e.pointerType !== "mouse";
+
+    if (this.currentTool === "eraser") {
+      if (isTouch) this.hoverGrid = null;
+      this.render();
       return;
     }
 
@@ -1431,19 +1517,39 @@ const Board = {
         relation: qMeta.axisMode,
         timestamp: Date.now()
       });
+      if (isTouch) {
+        this.hoverGrid = null;
+        this.render();
+      }
       return;
     }
 
     if (this.currentTool === "label") {
+      if (isTouch) this.hoverGrid = null;
       this.labelAt(g);
       return;
     }
 
     if (this.currentTool === "segment" || this.currentTool === "curve") {
-      if (this.tempPoints.length === 0) {
-        this.tempPoints.push({ gx: g.gx, gy: g.gy });
+      const p1 = this.tempPoints[0];
+      if (!p1) return;
+
+      if (this.justStartedFirstPoint) {
+        // Trường hợp 1: Học sinh chạm tại p1, kéo tới g rồi nhấc tay -> vẽ xong nét ngay lập tức
+        if (p1.gx !== g.gx || p1.gy !== g.gy) {
+          this.commitShape({
+            type: this.currentTool,
+            points: [p1, { gx: g.gx, gy: g.gy }],
+            label: "",
+            relation: qMeta.axisMode,
+            timestamp: Date.now()
+          });
+          this.tempPoints = [];
+          if (isTouch) this.hoverGrid = null;
+        }
+        // Trường hợp 2: Chạm rồi nhấc ngay tại chỗ (g === p1) -> giữ p1 chờ học sinh chấm điểm thứ 2
       } else {
-        const p1 = this.tempPoints[0];
+        // Lần chạm điểm thứ 2
         if (p1.gx !== g.gx || p1.gy !== g.gy) {
           this.commitShape({
             type: this.currentTool,
@@ -1454,26 +1560,42 @@ const Board = {
           });
         }
         this.tempPoints = [];
+        if (isTouch) this.hoverGrid = null;
       }
       this.render();
       return;
     }
 
     if (this.currentTool === "polyline" || this.currentTool === "polygon") {
-      // Check if clicking start point of polygon to close it
-      if (this.currentTool === "polygon" && this.tempPoints.length >= 3) {
-        const first = this.tempPoints[0];
-        if (first.gx === g.gx && first.gy === g.gy) {
-          this.finishMultiPointShape();
-          return;
+      if (this.justStartedFirstPoint) {
+        if (this.pointerDownGrid && (this.pointerDownGrid.gx !== g.gx || this.pointerDownGrid.gy !== g.gy)) {
+          this.tempPoints.push({ gx: g.gx, gy: g.gy });
         }
-      }
-      const last = this.tempPoints[this.tempPoints.length - 1];
-      if (!last || last.gx !== g.gx || last.gy !== g.gy) {
-        this.tempPoints.push({ gx: g.gx, gy: g.gy });
+      } else {
+        if (this.currentTool === "polygon" && this.tempPoints.length >= 3) {
+          const first = this.tempPoints[0];
+          if (first.gx === g.gx && first.gy === g.gy) {
+            if (isTouch) this.hoverGrid = null;
+            this.finishMultiPointShape();
+            return;
+          }
+        }
+        const last = this.tempPoints[this.tempPoints.length - 1];
+        if (!last || last.gx !== g.gx || last.gy !== g.gy) {
+          this.tempPoints.push({ gx: g.gx, gy: g.gy });
+        }
       }
       this.render();
     }
+  },
+
+  onPointerCancel() {
+    this.isPointerDown = false;
+    if (this.justStartedFirstPoint && (this.currentTool === "segment" || this.currentTool === "curve")) {
+      this.tempPoints = [];
+    }
+    this.hoverGrid = null;
+    this.render();
   },
 
   finishMultiPointShape() {
@@ -1509,7 +1631,7 @@ const Board = {
   eraseAt(g) {
     const qState = session.questions[session.currentIndex];
     const idx = qState.shapes.findIndex(sh =>
-      sh.points.some(p => Math.abs(p.gx - g.gx) <= 0 && Math.abs(p.gy - g.gy) <= 0) ||
+      sh.points.some(p => Math.hypot(p.gx - g.gx, p.gy - g.gy) <= 0.75) ||
       this.isPointNearShapeSegments(g, sh)
     );
     if (idx !== -1) {
@@ -1521,15 +1643,17 @@ const Board = {
 
   isPointNearShapeSegments(g, sh) {
     if (sh.points.length < 2) return false;
+    const threshold = sh.type === "curve" ? 2.2 : 0.85;
     for (let i = 0; i < sh.points.length - 1; i++) {
       const a = sh.points[i];
       const b = sh.points[i + 1];
-      const minX = Math.min(a.gx, b.gx), maxX = Math.max(a.gx, b.gx);
-      const minY = Math.min(a.gy, b.gy), maxY = Math.max(a.gy, b.gy);
+      const pad = sh.type === "curve" ? 2 : 1;
+      const minX = Math.min(a.gx, b.gx) - pad, maxX = Math.max(a.gx, b.gx) + pad;
+      const minY = Math.min(a.gy, b.gy) - pad, maxY = Math.max(a.gy, b.gy) + pad;
       if (g.gx >= minX && g.gx <= maxX && g.gy >= minY && g.gy <= maxY) {
         const cross = Math.abs((b.gx - a.gx) * (g.gy - a.gy) - (b.gy - a.gy) * (g.gx - a.gx));
         const len = Math.hypot(b.gx - a.gx, b.gy - a.gy) || 1;
-        if (cross / len <= 0.6) return true;
+        if (cross / len <= threshold) return true;
       }
     }
     return false;
@@ -2037,6 +2161,9 @@ const App = {
   init() {
     this.fitViewport();
     window.addEventListener("resize", () => this.fitViewport());
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", () => this.fitViewport());
+    }
     Board.init();
 
     if (loadSession()) {
@@ -2051,7 +2178,9 @@ const App = {
 
   fitViewport() {
     const stage = document.getElementById("app-stage");
-    const scale = Math.min(window.innerWidth / 1440, window.innerHeight / 810);
+    const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+    const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const scale = Math.min(vw / 1440, vh / 810);
     stage.style.transform = `scale(${scale})`;
   },
 
